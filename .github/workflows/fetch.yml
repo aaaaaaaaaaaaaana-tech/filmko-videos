@@ -28,6 +28,9 @@ on:
       prio:
         description: "1 = highest priority (by-name request): take the whole slice fleet for this film"
         required: false
+      detach:
+        description: "1 = after dispatching the slices this run exits (frees its runner); seg_watch.yml re-runs it once all slices are done"
+        required: false
       doc_path:
         description: "Firestore doc to patch (series episode, e.g. titles/<titleId>/episodes/s01e003)"
         required: false
@@ -42,11 +45,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 340
     env:
-      GH_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
       URL: ${{ inputs.url }}
       IN_URL: ${{ inputs.url }}
       PAR_TEST: ${{ inputs.parallel_test }}
       PRIO: ${{ inputs.prio }}
+      DETACH: ${{ inputs.detach }}
       VID: ${{ inputs.id }}
       JOB_ID: ${{ inputs.job_id }}
       DOC_PATH_IN: ${{ inputs.doc_path }}
@@ -55,6 +59,7 @@ jobs:
       SOURCES: ${{ inputs.sources }}
       REFERER: ${{ inputs.referer }}
       FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+      GH_FLEET: ${{ secrets.GH_FLEET }}
       MIRROR_REPOS: ${{ secrets.MIRROR_REPOS }}
       OBJ_ENDPOINT: ${{ secrets.OBJ_ENDPOINT }}
       OBJ_BUCKET: ${{ secrets.OBJ_BUCKET }}
@@ -112,7 +117,7 @@ jobs:
           fi
           pjstatus fetch running
           TAG="v-$VID"
-          if gh release view "$TAG" >/dev/null 2>&1; then echo "already published"; exit 0; fi
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "already published"; gh release delete "det-$VID" --cleanup-tag -y >/dev/null 2>&1 || true; exit 0; fi
           mkdir -p work
           # install only what the runner image does not already have (apt update + install costs ~18 s per run)
           if ! { command -v ffmpeg && command -v ffprobe && command -v aria2c; } >/dev/null 2>&1; then
@@ -242,6 +247,8 @@ jobs:
           }
           PAR1080=0; FIT1080=0
           USE_SEG=0; { [ "${SRC_DUR:-0}" -ge 1200 ] || { [ "${PRIO:-0}" = 1 ] && [ "${SRC_DUR:-0}" -ge 600 ]; } || { [ "${PAR_TEST:-}" = 1 ] && [ "${SRC_DUR:-0}" -ge 20 ]; }; } && USE_SEG=1
+          # resumed after a detached dispatch: always take the slice path (the plan lives in det-<id>)
+          RESUMED=0; if gh release view "det-$VID" >/dev/null 2>&1; then USE_SEG=1; RESUMED=1; fi
           case " $QS " in *" 1080 "*)
             VINFO="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,pix_fmt,profile,level,bit_rate -of default=nw=1 "$SRC" 2>/dev/null)"
             vget() { printf '%s\n' "$VINFO" | sed -n "s/^$1=//p" | head -n1; }
@@ -278,6 +285,11 @@ jobs:
               SL=$(( (SRC_DUR + NSEG - 1) / NSEG ))
               SBR=$(( (1850000000 * 8 / SRC_DUR) - 160000 )); [ "$SBR" -ge 300000 ] || SBR=300000; [ "$SBR" -le 8000000 ] || SBR=8000000
               TAGP="part-$VID"
+              # resumed after a detached dispatch: keep the exact slice plan of the first run
+              if gh release download "det-$VID" -p det.json -O /tmp/det.json --clobber >/dev/null 2>&1 && [ -s /tmp/det.json ]; then
+                NSEG="$(jq -r .nseg /tmp/det.json)"; SL="$(jq -r .sl /tmp/det.json)"; SEGQ="$(jq -r .segq /tmp/det.json)"; SBR="$(jq -r .sbr /tmp/det.json)"
+                echo "resumed plan from detached run: slices=$NSEG len=$SL q=$SEGQ"
+              fi
               # ---- fleet: extra GitHub accounts from the app's upload tab take slices too (round-robin, failover) ----
               FLEET_R=("$GITHUB_REPOSITORY"); FLEET_T=("$GH_TOKEN")
               if [ -n "${FIREBASE_SA:-}" ] && [ -n "${SEAL_KEY:-}" ]; then
@@ -305,6 +317,10 @@ jobs:
               fi
               for fi_ in "${!FLEET_R[@]}"; do
                 [ "$SKIP_DISP" = 1 ] && break
+                # detached films: keep the main repo's runners free for merge/publish, slices go to the fleet accounts only
+                if [ "${DETACH:-0}" = 1 ] && [ "$fi_" = 0 ] && [ "${#FLEET_R[@]}" -ge 3 ]; then echo "fleet: main repo kept free for merge/publish (no slices here)"; continue; fi
+                # keep a part release from an earlier attempt: finished slices (done-N.txt) are never redone
+                if ghx "$fi_" release view "$TAGP" -R "${FLEET_R[$fi_]}" >/dev/null 2>&1; then LIVE+=("$fi_"); echo "fleet: account #$fi_ keeps its part release (finished slices are reused)"; continue; fi
                 ghx "$fi_" release delete "$TAGP" -R "${FLEET_R[$fi_]}" --cleanup-tag -y >/dev/null 2>&1 || true
                 if ghx "$fi_" release create "$TAGP" -R "${FLEET_R[$fi_]}" -t "$TAGP" -n "temporary: parallel slices (auto-deleted)" >/dev/null 2>&1; then LIVE+=("$fi_"); else echo "fleet: account #$fi_ could not open a slice release, skipped"; fi
               done
@@ -313,8 +329,25 @@ jobs:
               echo "fleet accounts in use: $NACC"
               SLICE_ACC=()
               assets_all() { for i in "${LIVE[@]}"; do ghx "$i" release view "$TAGP" -R "${FLEET_R[$i]}" --json assets -q '.assets[].name' 2>/dev/null; done | sort -u; }
-              disp_slice() { # $1 = slice index; tries the preferred account then the others
-                local si="$1" k a pref="${2:-$(( $1 % NACC ))}"
+              VIRT=()
+              pick_least() { # least-loaded live account (queued+running encode_seg there, plus fetch runs if it is the main repo); sets PICK
+                local a idx n f bl=999999
+                PICK=0
+                for ((a=0; a<NACC; a++)); do
+                  idx="${LIVE[$a]}"
+                  n="$(ghx "$idx" run list -R "${FLEET_R[$idx]}" -w encode_seg.yml -L 100 --json status -q '[.[]|select(.status!="completed")]|length' 2>/dev/null || echo 0)"; case "$n" in ''|*[!0-9]*) n=0 ;; esac
+                  if [ "${FLEET_R[$idx],,}" = "${GITHUB_REPOSITORY,,}" ]; then
+                    f="$(ghx "$idx" run list -R "${FLEET_R[$idx]}" -w fetch.yml -L 100 --json status -q '[.[]|select(.status!="completed")]|length' 2>/dev/null || echo 0)"; case "$f" in ''|*[!0-9]*) f=0 ;; esac
+                    n=$((n+f))
+                  fi
+                  n=$((n + ${VIRT[$a]:-0}))
+                  if [ "$n" -lt "$bl" ]; then bl=$n; PICK=$a; fi
+                done
+                VIRT[$PICK]=$(( ${VIRT[$PICK]:-0} + 1 ))
+              }
+              disp_slice() { # $1 = slice index; tries the least-loaded account first, then the others
+                local si="$1" k a pref
+                if [ -n "${2:-}" ]; then pref="$2"; else pick_least; pref="$PICK"; fi
                 local sl="$SL"; [ "$si" -eq $((NSEG-1)) ] && sl=0
                 local sargs=(-f id="$VID" -f tag="$TAG" -f idx="$si" -f start="$((si*SL))" -f len="$sl" -f qualities="$SEGQ" -f bitrate1080="$SBR" -f referer="${REFERER:-}")
                 if [ -n "${IN_URL:-}" ]; then sargs+=(-f url="$IN_URL"); else sargs+=(-f job_id="${JOB_ID:-}" -f item_id="${ITEM_ID:-$VID}"); fi
@@ -330,9 +363,33 @@ jobs:
               seg_try=(); seg_dt=(); for ((si=0; si<NSEG; si++)); do seg_try[$si]=0; seg_dt[$si]=0; done
               disp=0
               if [ "$SKIP_DISP" = 1 ]; then disp=$NSEG; echo "resume: skipping slice dispatch, all slices already done"
-              else for ((si=0; si<NSEG; si++)); do if disp_slice "$si"; then disp=$((disp+1)); seg_dt[$si]=$(date +%s); else echo "slice $si dispatch failed everywhere"; fi; done; fi
+              else
+                HAVE0="$(assets_all)"
+                # slice cap: at most SEGCAP encode-seg runs (all films, all accounts) at once, because every slice pulls
+                # the source file and the source host cuts connections when too many films hit it together.
+                # A detached run leaves the rest to seg_watch, which dispatches them as slots free up.
+                SEGCAP="${SEGCAP:-8}"; ACT=0   # initial dispatch stays at 8; seg_watch raises to 16 when the source is healthy
+                if [ "${DETACH:-0}" = 1 ]; then for a_ in "${LIVE[@]}"; do n_="$(ghx "$a_" run list -R "${FLEET_R[$a_]}" -w encode_seg.yml -L 100 --json status -q '[.[]|select(.status!="completed")]|length' 2>/dev/null || echo 0)"; case "$n_" in ''|*[!0-9]*) n_=0 ;; esac; ACT=$((ACT+n_)); done; fi
+                for ((si=0; si<NSEG; si++)); do
+                  if printf '%s\n' "$HAVE0" | grep -qx "done-$si.txt"; then echo "  slice $si already finished, not re-dispatched"; disp=$((disp+1)); seg_dt[$si]=$(date +%s)
+                  elif [ "${DETACH:-0}" = 1 ] && [ "$ACT" -ge "$SEGCAP" ]; then echo "  slice $si left for seg_watch (slice cap $SEGCAP, $ACT active)"; disp=$((disp+1)); seg_dt[$si]=0
+                  elif disp_slice "$si"; then disp=$((disp+1)); seg_dt[$si]=$(date +%s); ACT=$((ACT+1))
+                  else echo "slice $si dispatch failed everywhere"; fi
+                done
+              fi
               segok=0
-              seg_dispatch() { disp_slice "$1" "$(( ${SLICE_ACC[$1]:-0} + 1 ))"; }
+              seg_dispatch() { VIRT=(); disp_slice "$1"; }
+              if [ "${DETACH:-0}" = 1 ] && [ "$SKIP_DISP" != 1 ] && [ "$disp" -eq "$NSEG" ] && [ -n "${SEAL_KEY:-}" ]; then
+                PENC="$(jq -nc --arg u "${IN_URL:-}" --arg s "${SOURCES:-}" --arg r "${REFERER:-}" '{u:$u,s:$s,r:$r}' | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:SEAL_KEY -base64 -A)"
+                jq -n --arg p "$PENC" --arg id "$VID" --arg job "${JOB_ID:-}" --arg item "${ITEM_ID:-}" --arg doc "${DOC_PATH_IN:-}" --arg prio "${PRIO:-}" --arg segq "$SEGQ" --argjson nseg "$NSEG" --argjson sl "$SL" --argjson sbr "$SBR" --argjson nacc "$NACC" '{nacc:$nacc,p:$p,id:$id,job_id:$job,item_id:$item,doc_path:$doc,prio:$prio,segq:$segq,nseg:$nseg,sl:$sl,sbr:$sbr}' > /tmp/det.json
+                gh release delete "det-$VID" --cleanup-tag -y >/dev/null 2>&1 || true
+                if gh release create "det-$VID" -t "det-$VID" -n "temporary: detached fetch (auto-deleted)" >/dev/null 2>&1 && gh release upload "det-$VID" /tmp/det.json --clobber >/dev/null 2>&1; then
+                  echo "T_DETACHED $(date -u +%H:%M:%S) slices=$NSEG"
+                  gh workflow run seg_watch.yml -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || true
+                  exit 0
+                fi
+                echo "detach marker failed, staying attached"
+              fi
               if [ "$disp" -eq "$NSEG" ]; then
                 # failover: a slice that dies or hangs is re-dispatched on another account instead of
                 # killing the film; finished slices are never redone (done-<i>.txt stays in the part release).
@@ -360,7 +417,7 @@ jobs:
                     if [ -n "$info" ]; then st="$(printf '%s' "$info" | awk '{print $2}')"; fi
                     # أي تشغيلة للشريحة دي شغالة أكتر من SLOW ثانية (من لحظة بدء التشغيل، مش من الطابور) = متعلقة (الـconcurrency جروب بيمنع الجديدة
                     # من إنها تبدأ لحد ما القديمة تتشال) → بنلغيها كلها، مش الأحدث بس.
-                    stale="$(printf '%s\n' "$RUNS" | awk -v k="$si" -v now="$now" -v slow="$SLOW" 'NF && $1==k && $2 ~ /^(in_progress|queued|pending|requested|waiting)$/ && (now-$3)>slow {print $4}')"
+                    stale="$(printf '%s\n' "$RUNS" | awk -v k="$si" -v now="$now" -v slow="$SLOW" 'NF && $1==k && (($2=="in_progress" && (now-$3)>slow) || ($2 ~ /^(queued|pending|requested|waiting)$/ && (now-$3)>5400)) {print $4}')"
                     newest_stale=0
                     if [ -n "$stale" ] && [ -n "$info" ]; then
                       case " $stale " in *" $(printf '%s' "$info" | awk '{print $4}') "*) newest_stale=1 ;; esac
@@ -379,7 +436,7 @@ jobs:
                     if seg_dispatch "$si"; then echo "slice $si re-dispatched (try ${seg_try[$si]}, was ${st:-no run})"
                     else echo "slice $si re-dispatch failed everywhere (try ${seg_try[$si]})"; fi
                   done
-                  sleep 15
+                  sleep 60   # was 15: 12 coordinators x ~6 API calls per round used up the fleet tokens' 5000/h (403 on every fleet call)
                 done
               fi
               if [ "$segok" = 1 ]; then
@@ -507,6 +564,8 @@ jobs:
             | openssl pkeyutl -encrypt -pubin -inkey "$GITHUB_WORKSPACE/flk-pub.pem" \
                 -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 \
             | base64 -w0 > "$ID.key"
+          # key2: the same raw key sealed with SEAL_KEY (a repo secret) so publishing needs no Firestore read of secrets/enc
+          if [ -n "${SEAL_KEY:-}" ]; then printf '%s' "$K" | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:SEAL_KEY -base64 -A > "$ID.key2" || rm -f "$ID.key2"; fi
 
 
           # ---- مرايا: نفس الملفات المشفرة على أماكن تانية (فشل أي مرآة لا يوقف العملية) ----
@@ -545,8 +604,9 @@ jobs:
             fi
           done
 
-            gh release create "$TAG" ./*.flk "./$ID.key" "./$ID.mirrors.json" --title "$VID" --notes "filmko video"
+            gh release create "$TAG" ./*.flk "./$ID.key" $([ -s "$ID.key2" ] && echo "./$ID.key2") "./$ID.mirrors.json" --title "$VID" --notes "filmko video$([ "${DETACH:-0}" = 1 ] || [ "${PRIO:-0}" = 1 ] || [ "${RESUMED:-0}" = 1 ] && echo " prio")"
             pjstatus fetch ok
+            gh release delete "det-$VID" --cleanup-tag -y >/dev/null 2>&1 || true
             # لا نستنى جدولة GitHub (ممكن تتأخر لساعة): نشغّل النشر فورًا
             gh workflow run ext_watch.yml -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && echo "publish dispatched" || echo "publish dispatch skipped (cron will pick it up)"
           else
