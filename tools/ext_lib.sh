@@ -22,7 +22,19 @@ ext_targets_effective() { # -> the EXT_TARGETS lines this run may use
     esac
     printf '%s\n' "$line"
   done <<< "${EXT_TARGETS:-}"
-  [ -n "${EXT_EXTRA:-}" ] && printf '%s\n' "$EXT_EXTRA"
+  # telegram bots the admin app holds (secrets/exttargets): every enabled row, with all of its
+  # tokens, so a bot added, replaced or switched off in the app's upload tab changes this run
+  # without touching a secret. When the app has rows, they replace the EXT_EXTRA telegram line.
+  local tgl=""
+  if [ -n "${FIREBASE_SA:-}" ] && [ -n "${SEAL_KEY:-}" ] && command -v node >/dev/null 2>&1 && [ -f tools/tg_bots.mjs ]; then
+    tgl="$(node tools/tg_bots.mjs 2>/dev/null || true)"
+  fi
+  if [ -n "$tgl" ]; then
+    printf '%s\n' "$tgl"
+    printf '%s\n' "${EXT_EXTRA:-}" | grep -v '^telegram|' || true
+  else
+    [ -n "${EXT_EXTRA:-}" ] && printf '%s\n' "$EXT_EXTRA"
+  fi
   return 0
 }
 
@@ -133,12 +145,24 @@ tg_doc() { # bot_token chat_id file name -> file_id on stdout
 }
 
 tg_get() { # bot_token file_id dest -> downloads through the bot API (a bot can only read its own files)
-  local tok="$1" fid="$2" dest="$3" j path
-  j="$(curl -sS --max-time 120 "https://api.telegram.org/bot$tok/getFile?file_id=$(printf '%s' "$fid" | jq -sRr @uri)" 2>/dev/null)" || return 1
-  [ "$(printf '%s' "$j" | jq -r '.ok // false')" = true ] \
-    || { echo "telegram: getFile refused: $(printf '%s' "$j" | head -c 160 | tr -d '\r\n')" >&2; return 1; }
-  path="$(printf '%s' "$j" | jq -r '.result.file_path')"
-  curl -sS -f --max-time 1800 -o "$dest" "https://api.telegram.org/file/bot$tok/$path"
+  # getFile can answer 400 "temporarily unavailable" right after an upload or under parallel reads, so
+  # both steps are retried with a growing wait before the read is declared failed.
+  local tok="$1" fid="$2" dest="$3" j path try w
+  for try in 1 2 3 4 5 6; do
+    j="$(curl -sS --max-time 120 "https://api.telegram.org/bot$tok/getFile?file_id=$(printf '%s' "$fid" | jq -sRr @uri)" 2>/dev/null)" || j=""
+    if [ "$(printf '%s' "$j" | jq -r '.ok // false' 2>/dev/null)" = true ]; then
+      path="$(printf '%s' "$j" | jq -r '.result.file_path')"
+      if curl -sS -f --max-time 1800 -o "$dest" "https://api.telegram.org/file/bot$tok/$path" 2>/dev/null; then return 0; fi
+    else
+      w="$(printf '%s' "$j" | jq -r '.parameters.retry_after // 0' 2>/dev/null)"; case "$w" in ''|null|0) w=$((try * 5)) ;; esac
+      [ "$w" -gt 60 ] 2>/dev/null && w=60
+      [ "$try" -lt 6 ] && sleep "$w"
+      continue
+    fi
+    [ "$try" -lt 6 ] && sleep $((try * 3))
+  done
+  echo "telegram: getFile refused after retries: $(printf '%s' "$j" | head -c 160 | tr -d '\r\n')" >&2
+  return 1
 }
 
 # verify_one <provider> <cred> <base> <ref> <expected sha256> -> 0 when the bytes behind the ref hash
