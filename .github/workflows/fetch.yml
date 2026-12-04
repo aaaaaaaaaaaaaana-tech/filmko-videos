@@ -25,6 +25,12 @@ on:
       parallel_test:
         description: "1 = force the parallel 1080 encode path (testing only)"
         required: false
+      prio:
+        description: "1 = highest priority (by-name request): take the whole slice fleet for this film"
+        required: false
+      doc_path:
+        description: "Firestore doc to patch (series episode, e.g. titles/<titleId>/episodes/s01e003)"
+        required: false
 permissions:
   contents: write
   actions: write
@@ -40,8 +46,10 @@ jobs:
       URL: ${{ inputs.url }}
       IN_URL: ${{ inputs.url }}
       PAR_TEST: ${{ inputs.parallel_test }}
+      PRIO: ${{ inputs.prio }}
       VID: ${{ inputs.id }}
       JOB_ID: ${{ inputs.job_id }}
+      DOC_PATH_IN: ${{ inputs.doc_path }}
       ITEM_ID: ${{ inputs.item_id }}
       SEAL_KEY: ${{ secrets.SEAL_KEY }}
       SOURCES: ${{ inputs.sources }}
@@ -57,6 +65,13 @@ jobs:
       PIXELDRAIN_KEY: ${{ secrets.PIXELDRAIN_KEY }}
     steps:
       - uses: actions/checkout@v5
+      - name: self-heal (code version)
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_start fetch.yml
       - name: download and publish
         shell: bash
         run: |
@@ -78,6 +93,8 @@ jobs:
             DOC_PATH="$(printf '%s\n' "$QL" | sed -n 2p)"
             export DOC_PATH
           fi
+          # حلقة مسلسل: مستند الحلقة جاي من الحارس/المهمة، والنشر بيكتب عليه هو مش على مستند العمل
+          if [ -z "${DOC_PATH:-}" ] && [ -n "${DOC_PATH_IN:-}" ]; then DOC_PATH="$DOC_PATH_IN"; export DOC_PATH; fi
           [ -n "$URL" ] || { pjstatus fetch failed link_dead "مفيش لينك"; echo "no url"; exit 1; }
           printf '%s\n' "$URL" | _mask
           pjstatus fetch running
@@ -105,6 +122,18 @@ jobs:
             done
             return 1
           }
+          # أكوام مابيديش رابط ملف: بيدي صفحة (تحميل أو صفحة العمل) والرابط المباشر جواها بيخلص
+          # بعد دقايق. فبنحلّه هنا لحظة التنزيل نفسها — مش وقت ما الحارس شافه — وبنعيد بمحاولة
+          # جديدة برابط طازج لو الرابط باظ أو الصفحة رجّعت HTML بدل فيديو.
+          . tools/dl.sh
+          akwam_refresh() {
+            if src_is_page "$URL"; then
+              echo "akwam page: resolving a fresh direct link at download time"
+              local f; f="$(src_direct "$URL" "${REFERER:-https://akwam.ss/}")"
+              if [ -n "$f" ]; then echo "fresh link: $(printf '%s' "$f" | cut -c1-90)"; URL="$f"
+              else echo "no fresh link on that page, continuing with the url as given"; fi
+            fi
+          }
           get_http() {
             local u ok=0
             while IFS= read -r u; do
@@ -123,6 +152,14 @@ jobs:
               echo "curl source: $(printf '%s' "$u" | cut -c1-80)"
               rm -f "$SRC"
               curl -sSL --max-time 3000 --retry 2 -A "filmko-fetch/1.0" ${REFERER:+-e "$REFERER"} -o "$SRC" "$u" || true
+              if [ ! -s "$SRC" ] || [ -z "$(vh "$SRC")" ]; then
+                # سيرفرات بتبعت سلسلة شهادات ناقصة (زي dl365s: النطاق شغال بس الـ intermediate مش مبعوت)،
+                # فـ curl بيرفضه. إحنا بننزّل ملف من مصدر اختاره صاحبه، فبنعيد المحاولة بـ -k
+                # بدل ما الفيلم يترفض. لو السيرفر رفض أو الملف مش فيديو، اللي بعده بيمسك.
+                echo "retry without cert verify (incomplete chain on the source host)"
+                rm -f "$SRC"
+                curl -sSLk --max-time 3000 --retry 2 -A "filmko-fetch/1.0" ${REFERER:+-e "$REFERER"} -o "$SRC" "$u" || true
+              fi
               if [ -s "$SRC" ] && [ -n "$(vh "$SRC")" ]; then ok=1; break; fi
               echo "curl source not a video, trying next"
             done < <(printf '%s\n' "$URL"; printf '%s\n' "${SOURCES:-}")
@@ -144,7 +181,15 @@ jobs:
           case "$URL" in
             magnet:*|*.torrent|*.torrent\?*)
               pjstatus fetch failed torrent_dead "روابط التورنت متقفلة — استخدم رابط مباشر"; echo "torrent links are disabled"; exit 1 ;;
-            http://*|https://*) get_http || { pjstatus fetch failed link_dead "اللينك ميت أو السيرفر مش بيرد"; echo "cannot get a video from this link"; exit 1; } ;;
+            http://*|https://*)
+              ok=0
+              for try in 1 2 3; do
+                akwam_refresh
+                if get_http; then ok=1; break; fi
+                echo "attempt $try: no video yet, retrying with a fresh link"
+                sleep 5
+              done
+              [ "$ok" = 1 ] || { pjstatus fetch failed link_dead "اللينك ميت أو السيرفر مش بيرد"; echo "cannot get a video from this link"; exit 1; } ;;
             *) pjstatus fetch failed link_dead "نوع اللينك ده مش مدعوم"; echo "unsupported link"; exit 1 ;;
           esac
           [ -s "$SRC" ] || { pjstatus fetch failed link_dead "اللينك ميت أو السيرفر مش بيرد"; echo "empty download"; exit 1; }
@@ -183,7 +228,7 @@ jobs:
             [ "$SRC_DUR" -gt 0 ] && [ "$d" -gt 0 ] && [ $(( (d - SRC_DUR) * (d - SRC_DUR) * 2500 )) -le $(( SRC_DUR * SRC_DUR )) ]
           }
           PAR1080=0; FIT1080=0
-          USE_SEG=0; { [ "${SRC_DUR:-0}" -ge 1200 ] || { [ "${PAR_TEST:-}" = 1 ] && [ "${SRC_DUR:-0}" -ge 20 ]; }; } && USE_SEG=1
+          USE_SEG=0; { [ "${SRC_DUR:-0}" -ge 1200 ] || { [ "${PRIO:-0}" = 1 ] && [ "${SRC_DUR:-0}" -ge 600 ]; } || { [ "${PAR_TEST:-}" = 1 ] && [ "${SRC_DUR:-0}" -ge 20 ]; }; } && USE_SEG=1
           case " $QS " in *" 1080 "*)
             VINFO="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,pix_fmt,profile,level,bit_rate -of default=nw=1 "$SRC" 2>/dev/null)"
             vget() { printf '%s\n' "$VINFO" | sed -n "s/^$1=//p" | head -n1; }
@@ -213,34 +258,92 @@ jobs:
               # fair share of the ~20 free concurrent jobs: films fetching right now split 18 slots (each film also holds its own fetch job)
               NF="$(gh run list -R "$GITHUB_REPOSITORY" -w fetch.yml -s in_progress -L 30 --json displayTitle -q '[.[]|select(.displayTitle|test(" mx"))]|length' 2>/dev/null || echo 1)"; case "$NF" in ''|*[!0-9]*) NF=1 ;; esac; [ "$NF" -ge 1 ] || NF=1
               CAP=$(( (19 - NF) / NF )); [ "$CAP" -le 16 ] || CAP=16; [ "$CAP" -ge 2 ] || CAP=2
+              # بالاسم: الفيلم ده لوحده بياخد المكنات كلها، مش نصيبه من الزحمة
+              if [ "${PRIO:-0}" = 1 ]; then CAP=16; echo "priority film: slice cap raised to $CAP"; fi
               echo "films fetching now: $NF, slice cap per film: $CAP"
               [ "$NSEG" -le "$CAP" ] || NSEG="$CAP"; [ "${PAR_TEST:-}" = 1 ] && NSEG=4; [ "$NSEG" -ge 2 ] || NSEG=2
               SL=$(( (SRC_DUR + NSEG - 1) / NSEG ))
               SBR=$(( (1850000000 * 8 / SRC_DUR) - 160000 )); [ "$SBR" -ge 300000 ] || SBR=300000; [ "$SBR" -le 8000000 ] || SBR=8000000
-              TAGP="part-$VID"; gh release delete "$TAGP" --cleanup-tag -y >/dev/null 2>&1 || true
-              gh release create "$TAGP" -t "$TAGP" -n "temporary: parallel slices (auto-deleted)" >/dev/null
-              echo "T_SEG_DISPATCH $(date -u +%H:%M:%S) slices=$NSEG len=$SL q=$SEGQ"
-              disp=0
-              for ((si=0; si<NSEG; si++)); do
-                sl="$SL"; [ "$si" -eq $((NSEG-1)) ] && sl=0
-                sargs=(-f id="$VID" -f tag="$TAG" -f idx="$si" -f start="$((si*SL))" -f len="$sl" -f qualities="$SEGQ" -f bitrate1080="$SBR" -f referer="${REFERER:-}")
+              TAGP="part-$VID"
+              # ---- fleet: extra GitHub accounts from the app's upload tab take slices too (round-robin, failover) ----
+              FLEET_R=("$GITHUB_REPOSITORY"); FLEET_T=("$GH_TOKEN")
+              if [ -n "${FIREBASE_SA:-}" ] && [ -n "${SEAL_KEY:-}" ]; then
+                while IFS='|' read -r fr ft; do
+                  [ -n "$ft" ] || continue
+                  echo "::add-mask::$ft"
+                  [ "${fr,,}" = "${GITHUB_REPOSITORY,,}" ] && continue
+                  c1="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ft" https://api.github.com/user || echo 0)"
+                  c2="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ft" "https://api.github.com/repos/$fr/actions/workflows/encode_seg.yml" || echo 0)"
+                  if [ "$c1" = 200 ] && [ "$c2" = 200 ]; then FLEET_R+=("$fr"); FLEET_T+=("$ft"); else echo "fleet: $fr skipped (token $c1, workflow $c2)"; fi
+                done < <(node tools/gh_fleet.mjs 2>/dev/null || true)
+              fi
+              ghx() { local i="$1"; shift; GH_TOKEN="${FLEET_T[$i]}" gh "$@"; }
+              LIVE=(); SKIP_DISP=0
+              # استكمال: لو الـrelease المؤقت فيه قطع خلصت فعلاً (done-N.txt)، منمسحهاش ومنعيدش الشغل.
+              PRE="$(for i in "${!FLEET_R[@]}"; do ghx "$i" release view "$TAGP" -R "${FLEET_R[$i]}" --json assets -q '.assets[].name' 2>/dev/null; done | sort -u)"
+              PREDONE="$(printf '%s\n' "$PRE" | grep -cE '^done-[0-9]+\.txt$' || true)"; case "$PREDONE" in ''|*[!0-9]*) PREDONE=0 ;; esac
+              if [ "$PREDONE" -ge "$NSEG" ]; then
+                echo "resume: $PREDONE/$NSEG slice(s) already finished in the part release — keeping them, no re-download"
+                for fi_ in "${!FLEET_R[@]}"; do
+                  ghx "$fi_" release view "$TAGP" -R "${FLEET_R[$fi_]}" >/dev/null 2>&1 && LIVE+=("$fi_")
+                done
+                [ "${#LIVE[@]}" -ge 1 ] || LIVE=(0)
+                SKIP_DISP=1
+              fi
+              for fi_ in "${!FLEET_R[@]}"; do
+                [ "$SKIP_DISP" = 1 ] && break
+                ghx "$fi_" release delete "$TAGP" -R "${FLEET_R[$fi_]}" --cleanup-tag -y >/dev/null 2>&1 || true
+                if ghx "$fi_" release create "$TAGP" -R "${FLEET_R[$fi_]}" -t "$TAGP" -n "temporary: parallel slices (auto-deleted)" >/dev/null 2>&1; then LIVE+=("$fi_"); else echo "fleet: account #$fi_ could not open a slice release, skipped"; fi
+              done
+              [ "${#LIVE[@]}" -ge 1 ] || { echo "no usable account for slices"; LIVE=(0); ghx 0 release create "$TAGP" -t "$TAGP" -n "temporary" >/dev/null 2>&1 || true; }
+              NACC=${#LIVE[@]}
+              echo "fleet accounts in use: $NACC"
+              SLICE_ACC=()
+              assets_all() { for i in "${LIVE[@]}"; do ghx "$i" release view "$TAGP" -R "${FLEET_R[$i]}" --json assets -q '.assets[].name' 2>/dev/null; done | sort -u; }
+              disp_slice() { # $1 = slice index; tries the preferred account then the others
+                local si="$1" k a pref="${2:-$(( $1 % NACC ))}"
+                local sl="$SL"; [ "$si" -eq $((NSEG-1)) ] && sl=0
+                local sargs=(-f id="$VID" -f tag="$TAG" -f idx="$si" -f start="$((si*SL))" -f len="$sl" -f qualities="$SEGQ" -f bitrate1080="$SBR" -f referer="${REFERER:-}")
                 if [ -n "${IN_URL:-}" ]; then sargs+=(-f url="$IN_URL"); else sargs+=(-f job_id="${JOB_ID:-}" -f item_id="${ITEM_ID:-$VID}"); fi
                 [ -n "${SOURCES:-}" ] && sargs+=(-f sources="$SOURCES")
-                gh workflow run encode_seg.yml -R "$GITHUB_REPOSITORY" "${sargs[@]}" && disp=$((disp+1)) || echo "slice $si dispatch failed"
-              done
+                for ((k=0; k<NACC; k++)); do
+                  a=$(( (pref + k) % NACC ))
+                  if ghx "${LIVE[$a]}" workflow run encode_seg.yml -R "${FLEET_R[${LIVE[$a]}]}" "${sargs[@]}" >/dev/null 2>&1; then SLICE_ACC[$si]=$a; echo "  slice $si -> account #${LIVE[$a]}"; return 0; fi
+                  echo "  slice $si dispatch failed on account #${LIVE[$a]}, trying the next"
+                done
+                return 1
+              }
+              echo "T_SEG_DISPATCH $(date -u +%H:%M:%S) slices=$NSEG len=$SL q=$SEGQ"
+              disp=0
+              if [ "$SKIP_DISP" = 1 ]; then disp=$NSEG; echo "resume: skipping slice dispatch, all slices already done"
+              else for ((si=0; si<NSEG; si++)); do disp_slice "$si" && disp=$((disp+1)) || echo "slice $si dispatch failed everywhere"; done; fi
               segok=0
+              seg_dispatch() { disp_slice "$1" "$(( ${SLICE_ACC[$1]:-0} + 1 ))"; }
               if [ "$disp" -eq "$NSEG" ]; then
-                w0=$(date +%s)
-                while [ $(( $(date +%s) - w0 )) -lt 3000 ]; do
-                  nd="$(gh release view "$TAGP" --json assets -q '[.assets[].name|select(test("^done-[0-9]+\\.txt$"))]|length' 2>/dev/null || echo 0)"
-                  [ "${nd:-0}" -ge "$NSEG" ] && { segok=1; break; }
-                  if gh run list -R "$GITHUB_REPOSITORY" -w encode_seg.yml -L 40 --json displayTitle,conclusion -q '.[]|select(.displayTitle|test("encode-seg '"$TAG"' "))|.conclusion' 2>/dev/null | grep -qx failure; then echo "a slice run failed"; break; fi
-                  sleep 15
+                # failover: a slice that dies is re-dispatched on a free runner instead of killing the film;
+                # finished slices are never redone (their done-<i>.txt stays in the part release).
+                for attempt in 1 2 3; do
+                  w0=$(date +%s)
+                  while [ $(( $(date +%s) - w0 )) -lt 3000 ]; do
+                    nd="$(assets_all | grep -cE '^done-[0-9]+\.txt$' || true)"
+                    [ "${nd:-0}" -ge "$NSEG" ] && { segok=1; break; }
+                    fl=0; for i in "${LIVE[@]}"; do ghx "$i" run list -R "${FLEET_R[$i]}" -w encode_seg.yml -L 40 --json displayTitle,conclusion -q '.[]|select(.displayTitle|test("encode-seg '"$TAG"' "))|.conclusion' 2>/dev/null | grep -qx failure && fl=1; done
+                    if [ "$fl" = 1 ]; then echo "a slice run failed"; break; fi
+                    sleep 15
+                  done
+                  [ "$segok" = 1 ] && break
+                  miss=()
+                  have="$(assets_all)"
+                  for ((si=0; si<NSEG; si++)); do printf '%s\n' "$have" | grep -qx "done-$si.txt" || miss+=("$si"); done
+                  [ "${#miss[@]}" -eq 0 ] && { segok=1; break; }
+                  echo "slice failover: ${#miss[@]} slice(s) missing, re-dispatching (attempt $attempt): ${miss[*]}"
+                  for si in "${miss[@]}"; do seg_dispatch "$si" && echo "  slice $si re-dispatched" || echo "  slice $si re-dispatch failed"; done
+                  sleep 20
                 done
               fi
               if [ "$segok" = 1 ]; then
                 mkdir -p work/segs
-                gh release download "$TAGP" -p 'seg-*.mp4' -D work/segs --clobber && echo "T_SEG_COLLECTED $(date -u +%H:%M:%S)" || segok=0
+                for i in "${LIVE[@]}"; do ghx "$i" release download "$TAGP" -R "${FLEET_R[$i]}" -p 'seg-*.mp4' -D work/segs --clobber >/dev/null 2>&1 || echo "download from account #$i had nothing or failed"; done; echo "T_SEG_COLLECTED $(date -u +%H:%M:%S)"
               fi
               if [ "$segok" = 1 ]; then
                 mq() { # join one quality (parallel per quality)
@@ -254,7 +357,8 @@ jobs:
                 for pid in "${mpids[@]}"; do wait "$pid" || segok=0; done
               fi
               rm -rf work/segs
-              gh release delete "$TAGP" --cleanup-tag -y >/dev/null 2>&1 || true
+              for i in "${LIVE[@]}"; do ghx "$i" release delete "$TAGP" -R "${FLEET_R[$i]}" --cleanup-tag -y >/dev/null 2>&1 || true; done
+              echo "slices per account: $(for si in "${!SLICE_ACC[@]}"; do echo "${FLEET_R[${LIVE[${SLICE_ACC[$si]}]}]}"; done | sort | uniq -c | tr '\n' ' ')"
               if [ "$segok" != 1 ]; then echo "segment path failed, falling back to the single-runner path"; for q in $SEGQ; do rm -f "work/$VID-$q.mp4"; done; else echo "segment path ok: $SEGQ"; SEGDONE=1; fi
             fi
           fi
@@ -409,3 +513,11 @@ jobs:
             pjstatus fetch failed unknown "مفتاح التشفير مش متظبط"
             exit 1
           fi
+      - name: self-heal (retry on latest main)
+        if: failure()
+        env:
+          SH_INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          set -u
+          . tools/selfheal.sh
+          selfheal_on_fail fetch.yml
