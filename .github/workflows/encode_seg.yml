@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      GH_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
       URL: ${{ inputs.url }}
       VID: ${{ inputs.id }}
       IDX: ${{ inputs.idx }}
@@ -68,6 +68,9 @@ jobs:
           sudo apt-get update -qq >/dev/null
           sudo apt-get install -y -qq ffmpeg aria2 >/dev/null
           mkdir -p work; SRC=work/src.bin
+          # heartbeat: every 60 s, if the work folder grew (download or encode progress), refresh hb-<idx>.txt in the part
+          # release. seg_watch cancels a slice only when no heartbeat moved for several minutes.
+          ( last=-1; while true; do sleep 60; cur="$(du -sk work 2>/dev/null | cut -f1)"; if [ "$cur" != "$last" ]; then printf '%s %s\n' "$(date +%s)" "$cur" > "hb-$IDX.txt"; gh release upload "part-$VID" "hb-$IDX.txt" --clobber >/dev/null 2>&1 || true; last="$cur"; fi; done ) >/dev/null 2>&1 &
           . tools/dl.sh
           # أكوام بيبعت صفحة والرابط المباشر جواها بيخلص بعد دقايق: كل runner بيجيب رابطه الطازج
           # بنفسه وبيتأكد إن اللي نزل فيديو فعلاً قبل ما يشفّر. لو الصفحة رجّعت HTML بنعيد فوراً.
@@ -95,7 +98,7 @@ jobs:
           for q in $QUALS; do
             FC="$FC;[s$i]$(sf "$q")[v$i]"
             if [ "$q" = 1080 ] && [ -n "$BR1080" ]; then RC=(-b:v "$BR1080" -maxrate "$BR1080" -bufsize "$((BR1080*2))"); else RC=(-crf 23); fi
-            ARGS+=(-map "[v$i]" -map 0:a:0? -sn -c:v libx264 -preset veryfast "${RC[@]}" -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart "work/seg-$q-$IDX.mp4")
+            ARGS+=(-map "[v$i]" -map 0:a:0? -sn -c:v libx264 -preset superfast "${RC[@]}" -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart "work/seg-$q-$IDX.mp4")
             i=$((i+1))
           done
           TIME=(-ss "$START"); [ "$LEN" -gt 0 ] && TIME+=(-t "$LEN")
